@@ -19,7 +19,7 @@ settings:
     DEVELOPMENT_TEAM: "${DEVELOPMENT_TEAM}"
     SWIFT_VERSION: "5.0"
     MARKETING_VERSION: "0.1.0"
-    CURRENT_PROJECT_VERSION: "14"
+    CURRENT_PROJECT_VERSION: "15"
     GENERATE_INFOPLIST_FILE: YES
     ARCHS: arm64
     ENABLE_HARDENED_RUNTIME: NO
@@ -103,9 +103,10 @@ targets:
     platform: macOS
     sources: [Tests, App/MenuBarText.swift, App/FipsMark.swift, App/MacTunnelProvider.swift, App/MacDNSUpgrade.swift, Shared,
               ../app-common, ../app/Shared/InboundYAML.swift, ../app/Shared/TunnelNetworkSettings.swift, ../app/Shared/PathChange.swift,
-              App/MacWays.swift, App/MacConfigUpgrade.swift, App/MacConfigRules.swift]
+              App/MacWays.swift, App/MacConfigUpgrade.swift, App/MacConfigRules.swift, App/NodeKeyImport.swift]
     dependencies:
       - package: FipsNodeNearby
+      - package: FipsNodeKeys
       - package: FipsNodeSettings
       - package: FipsNodeStatus
       - package: Yams

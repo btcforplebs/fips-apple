@@ -22,6 +22,17 @@ struct FipsNodeMacApp: App {
                 .task { await Snapshot.runIfAsked(app: app) }
         }
         .defaultSize(width: 620, height: 820)
+        .commands {
+            CommandGroup(after: .appSettings) { NodeKeyImportCommand() }
+        }
+        // Use an existing node key (app menu): node keys only.
+        Window(NodeKeyImportWords.title, id: MacAppModel.nodeKeyWindowID) {
+            NodeKeyImportWindow(app: app)
+                .frame(minWidth: 480, minHeight: 360)
+                .preferredColorScheme(FipsNodeTheme.colorScheme)
+                .tint(FipsNodeTheme.cyan)
+        }
+        .defaultSize(width: 520, height: 420)
         // The menu bar icon: a light blue dot while the node is on, grey off.
         MenuBarExtra {
             MenuBarPanel(app: app)
@@ -62,6 +73,7 @@ final class MacAppModel {
     private(set) var switching = false
     var switchProblem: String?
     static let mainWindowID = "main"
+    static let nodeKeyWindowID = "nodeKey"
 
     /// The config as Peers edits it. Every edit comes back through `yaml`,
     /// so it is checked against MacConfigRules and saved there.
@@ -138,6 +150,21 @@ final class MacAppModel {
             npub = Self.npub(for: k)
             keyProblem = nil
         } catch { keyProblem = error.localizedDescription }
+    }
+
+    /// After "Use an existing node key" saved a key: show its npub, and
+    /// restart the tunnel on it if FIPS is on (the tunnel reads the key at
+    /// start). Never turns FIPS on.
+    func nodeKeyChanged() {
+        ensureKey()
+        switchProblem = nil
+        Task { [source] in
+            do {
+                try await source?.restartIfRunning()
+            } catch {
+                switchProblem = KeyRestart.problem(error)
+            }
+        }
     }
 
     private func pollRunning() async {
@@ -275,3 +302,35 @@ struct MacRootView: View {
 extension MacAppModel: NodeHomeHost {}
 
 extension TunnelSource: FipsNodeEngine {}
+
+/// The app menu's "Use an Existing Node Key…": opens its window.
+struct NodeKeyImportCommand: View {
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Button(NodeKeyImportWords.menuItem) {
+            NSApp.setActivationPolicy(.regular)
+            openWindow(id: MacAppModel.nodeKeyWindowID)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+}
+
+/// The window's page, on the app's own key store. A saved key restarts the
+/// tunnel if it is on (MacAppModel.nodeKeyChanged).
+struct NodeKeyImportWindow: View {
+    @StateObject private var model: NodeKeyModel
+    let app: MacAppModel
+
+    init(app: MacAppModel) {
+        self.app = app
+        _model = StateObject(wrappedValue: NodeKeyModel(
+            store: app.keyStore, npubFor: MacAppModel.npub(for:),
+            onChange: { [weak app] in app?.nodeKeyChanged() }))
+    }
+
+    var body: some View {
+        NodeKeyImportView(model: model, npubFor: MacAppModel.npub(for:), restartProblem: app.switchProblem)
+            .onAppear { model.reload() }
+    }
+}
