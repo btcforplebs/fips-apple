@@ -79,12 +79,15 @@ final class TunnelSource: StatusSource {
         await ConfigSync.apply(yaml(), to: self)
     }
 
-    /// Stop and start again, for a new node key.
-    func restartIfRunning() async {
+    /// Stop and start again, for a new node key: the tunnel reads the key
+    /// only at start. Also while connecting or reasserting, which would keep
+    /// the old key (KeyRestart.needed). Throws when the stop or the start
+    /// failed, so the app can say FIPS is off. Never turns an off node on.
+    func restartIfRunning() async throws {
         await loadIfNeeded()
-        guard manager?.connection.status == .connected else { return }
-        try? await turnOff()
-        try? await turnOn()
+        guard let status = manager?.connection.status, KeyRestart.needed(status) else { return }
+        try await turnOff()
+        try await turnOn()
     }
 
     // MARK: Private

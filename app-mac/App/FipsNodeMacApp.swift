@@ -157,7 +157,14 @@ final class MacAppModel {
     /// start). Never turns FIPS on.
     func nodeKeyChanged() {
         ensureKey()
-        Task { [source] in await source?.restartIfRunning() }
+        switchProblem = nil
+        Task { [source] in
+            do {
+                try await source?.restartIfRunning()
+            } catch {
+                switchProblem = KeyRestart.problem(error)
+            }
+        }
     }
 
     private func pollRunning() async {
@@ -313,15 +320,17 @@ struct NodeKeyImportCommand: View {
 /// tunnel if it is on (MacAppModel.nodeKeyChanged).
 struct NodeKeyImportWindow: View {
     @StateObject private var model: NodeKeyModel
+    let app: MacAppModel
 
     init(app: MacAppModel) {
+        self.app = app
         _model = StateObject(wrappedValue: NodeKeyModel(
             store: app.keyStore, npubFor: MacAppModel.npub(for:),
             onChange: { [weak app] in app?.nodeKeyChanged() }))
     }
 
     var body: some View {
-        NodeKeyImportView(model: model, npubFor: MacAppModel.npub(for:))
+        NodeKeyImportView(model: model, npubFor: MacAppModel.npub(for:), restartProblem: app.switchProblem)
             .onAppear { model.reload() }
     }
 }

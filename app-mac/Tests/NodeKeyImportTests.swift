@@ -2,6 +2,7 @@ import XCTest
 import SwiftUI
 import AppKit
 import FipsNodeKeys
+import NetworkExtension
 
 /// "Use an existing node key" on the Mac. No real key anywhere: the key is
 /// the NIP-19 spec's example, the keychain is in memory, and the npub is a
@@ -58,6 +59,21 @@ final class NodeKeyImportTests: XCTestCase {
             XCTAssertNotNil(model.message)
         }
         XCTAssertEqual(try store.load(), before)
+    }
+
+    /// Tron: a tunnel still connecting or reasserting read the old key too,
+    /// so it restarts; an off node is never turned on.
+    func testRestartCoversEveryUpState() {
+        for s in [NEVPNStatus.connected, .connecting, .reasserting] { XCTAssertTrue(KeyRestart.needed(s), "\(s.rawValue)") }
+        for s in [NEVPNStatus.disconnected, .disconnecting, .invalid] { XCTAssertFalse(KeyRestart.needed(s), "\(s.rawValue)") }
+    }
+
+    /// Tron: a failed restart is said, not hidden.
+    func testFailedRestartSaysFIPSMayBeOff() {
+        struct Boom: LocalizedError { var errorDescription: String? { "boom" } }
+        let m = KeyRestart.problem(Boom())
+        XCTAssertTrue(m.contains("boom"))
+        XCTAssertTrue(m.contains("Turn FIPS on again"))
     }
 
     func testConfirmNamesTheNewAndOldAddress() {

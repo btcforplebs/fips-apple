@@ -1,4 +1,5 @@
 import SwiftUI
+import NetworkExtension
 import FipsNodeKeys
 import FipsNodeSettings
 
@@ -43,11 +44,31 @@ enum NodeKeyImportWords {
     }
 }
 
+/// After a new key is saved, the tunnel restarts so it runs the new key.
+enum KeyRestart {
+    /// Restart in every state that has the tunnel up or coming up: each one
+    /// read the old key at start. Off (or no profile) stays off.
+    static func needed(_ status: NEVPNStatus) -> Bool {
+        switch status {
+        case .connected, .connecting, .reasserting: return true
+        case .disconnected, .disconnecting, .invalid: return false
+        @unknown default: return false
+        }
+    }
+
+    /// What the app says when that restart failed: FIPS may now be off.
+    static func problem(_ error: Error) -> String {
+        "The new node key is saved, but FIPS could not restart on it (\(error.localizedDescription)). Turn FIPS on again."
+    }
+}
+
 /// The page. `npubFor` is the engine's FipsNodeNpub in the app, and a
 /// stand-in in tests.
 struct NodeKeyImportView: View {
     @ObservedObject var model: NodeKeyModel
     let npubFor: (NodeKey) -> String?
+    /// The app's switch problem: a restart on the new key that failed.
+    var restartProblem: String? = nil
     @State private var pasted = ""
 
     var body: some View {
@@ -87,6 +108,9 @@ struct NodeKeyImportView: View {
 
             if let message = model.message {
                 Section { Text(message).foregroundStyle(FipsNodeTheme.amber) }
+            }
+            if let restartProblem {
+                Section { Text(restartProblem).foregroundStyle(FipsNodeTheme.amber) }
             }
         }
         .formStyle(.grouped)
