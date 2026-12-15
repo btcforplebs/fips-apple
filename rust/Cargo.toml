@@ -1,0 +1,38 @@
+[package]
+name = "fipsnode"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# A whole FIPS node for the standalone iOS app's packet tunnel: started from a
+# YAML string and a mesh key, packets in and out over a C callback and a C
+# call (the tunnel owns the TUN), status JSON, and a pass-through for the
+# node's read-only `show_*` queries and `connect`. C ABI in include/fipsnode.h.
+#
+# Cut down from Nostr Vault's fips-v2-android (lib nvfips): no smoltcp stack,
+# no ingress/export, no strangers' door, no browser relay link, no Nearby.
+[lib]
+name = "fipsnode"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+# Our fork's `combined` branch (btcforplebs/fips: upstream jmcorgan/fips
+# master with our upstream PR branches merged in) at the commit in engine/PIN.
+# engine/fetch.sh puts it in engine/src; run it before the first build, and
+# with --bump after combined is rebuilt on a newer upstream master.
+fips = { package = "fips-mesh", path = "engine/src/crates/fips" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+zeroize = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+# `stream` (src/stream.rs): the node ends a mesh TCP itself for an app.
+smoltcp = { version = "0.13.1", default-features = false, features = ["std", "medium-ip", "proto-ipv6", "socket-tcp"] }
+
+[profile.release]
+lto = "thin"
+strip = true

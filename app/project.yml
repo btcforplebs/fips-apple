@@ -1,0 +1,124 @@
+name: FipsNode
+options:
+  bundleIdPrefix: com.havenapp.fipsnode
+  deploymentTarget:
+    iOS: "17.0"
+packages:
+  # Sibling checkouts next to this repo (not public yet).
+  FipsNodeStatus: { path: ../../fips-node-status-tao }
+  FipsNodeSettings: { path: ../../fips-node-settings-tory }
+  FipsNodeKeys: { path: ../../fips-node-keys-tidy }
+  # Find phones nearby (Tal, fips-node-ios-tal-nearby): runs in the tunnel.
+  FipsNodeNearby: { path: Nearby }
+  # Bluetooth LE lane (Tom): runs in the APP, relays to the tunnel's node over
+  # [::1] through the bridge port. Own package so sits-ios can use it later.
+  FipsRadioLanes: { path: Radio }
+  Yams: { url: https://github.com/jpsim/Yams.git, from: 5.1.0 }
+settings:
+  base:
+    # Your Apple team ID, from the environment (xcodegen expands it).
+    DEVELOPMENT_TEAM: "${DEVELOPMENT_TEAM}"
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "15"
+    GENERATE_INFOPLIST_FILE: YES
+    ARCHS: arm64
+    # Dev signing only. Device builds are signed by scripts/build.sh with the
+    # portal dev profiles; the simulator gets an ad-hoc sign so the Keychain
+    # access group entitlement applies there too.
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: "-"
+    PROVISIONING_PROFILE_SPECIFIER: ""
+targets:
+  FipsNode:
+    type: application
+    platform: iOS
+    # app-common: Home, Peers, Ways to connect, setup cards, the trust sheet
+    # and their parts, built by the Mac app (app-mac) too.
+    sources: [App, Shared, ../app-common]
+    dependencies:
+      - target: FipsNodeTunnel
+      - package: FipsNodeStatus
+      - package: FipsNodeSettings
+      - package: FipsNodeKeys
+      - package: FipsNodeNearby
+      - package: FipsRadioLanes
+      - package: Yams
+      - framework: ../rust/build/ios/FipsNode.xcframework
+        embed: false
+    scheme:
+      testTargets: [FipsNodeAppTests]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.havenapp.fipsnode
+        PRODUCT_NAME: FipsNode
+        PRODUCT_MODULE_NAME: FipsNodeApp
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        INFOPLIST_KEY_CFBundleDisplayName: "FIPS Node (beta)"
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIStatusBarStyle: UIStatusBarStyleLightContent
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait
+        # App Store upload refuses an iPad build without all four (ITMS-90474, multitasking).
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        INFOPLIST_KEY_NSCameraUsageDescription: "Scan a node key QR code."
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.utilities
+        INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Find phones nearby links this node to FIPS devices in Wi-Fi range."
+        INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription: "Bluetooth links this node to FIPS phones nearby with no internet."
+    # NSBonjourServices is an array, which INFOPLIST_KEY_ can't carry; this
+    # file is merged with the generated one. A browse for a type not listed
+    # fails with NoAuth (-65555), silently.
+    info:
+      path: App/Info.plist
+      properties:
+        NSBonjourServices: [_fips._udp]
+        # Keychain access group (team prefix included), read by FipsNodeShared.
+        FipsNodeKeyGroup: "$(DEVELOPMENT_TEAM).com.havenapp.fipsnode.shared"
+        # fipsnode://trust?npub=…&name=…&from=… opens the confirm sheet (TrustLink.swift).
+        CFBundleURLTypes:
+          - CFBundleURLName: com.havenapp.fipsnode.trust
+            CFBundleURLSchemes: [fipsnode]
+        # Bluetooth lane: keep scanning/dialing (and a link's bytes) while
+        # the app is in the background. Advertising goes to the overflow area
+        # there, so only our own dialing works in the background.
+        UIBackgroundModes: [bluetooth-central, bluetooth-peripheral]
+    entitlements:
+      path: App/App.entitlements
+      properties:
+        com.apple.developer.networking.networkextension: [packet-tunnel-provider]
+        keychain-access-groups: ["$(AppIdentifierPrefix)com.havenapp.fipsnode.shared"]
+  # Logic tests hosted by the app (NodeConfig, ConfigRules):
+  #   xcodebuild test -scheme FipsNode -destination 'platform=iOS Simulator,id=<udid>'
+  FipsNodeAppTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [AppTests]
+    dependencies:
+      - target: FipsNode
+      - package: FipsNodeSettings
+      - package: Yams
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.havenapp.fipsnode.apptests
+        GENERATE_INFOPLIST_FILE: YES
+  FipsNodeTunnel:
+    type: app-extension
+    platform: iOS
+    sources: [Tunnel, Shared]
+    dependencies:
+      - package: FipsNodeKeys
+      - package: FipsNodeNearby
+      - package: Yams
+      - framework: ../rust/build/ios/FipsNode.xcframework
+        embed: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.havenapp.fipsnode.tunnel
+        PRODUCT_NAME: FipsNodeTunnel
+        INFOPLIST_FILE: Tunnel/Info.plist
+        INFOPLIST_KEY_CFBundleDisplayName: FipsNodeTunnel
+    entitlements:
+      path: Tunnel/Tunnel.entitlements
+      properties:
+        com.apple.developer.networking.networkextension: [packet-tunnel-provider]
+        keychain-access-groups: ["$(AppIdentifierPrefix)com.havenapp.fipsnode.shared"]
