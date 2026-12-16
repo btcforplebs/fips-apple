@@ -247,14 +247,15 @@ impl FipsNode {
         let sink: dns::SharedSink = Arc::new(std::sync::Mutex::new(sink));
         let streams = {
             let (to_mesh, firewall, counters) = (to_mesh.clone(), firewall.clone(), counters.clone());
+            // A full queue never stalls the stream thread: it keeps the packet
+            // and sends nothing new until the queue takes it (src/stream.rs). The
+            // capacity check keeps most held packets out of `to_mesh_dropped`;
+            // one that races the tun path for the last slot is still counted.
             let out: stream::ToMesh = Arc::new(move |p: &[u8]| {
-                // A full queue: give it a moment, then drop (TCP resends).
-                for _ in 0..20 {
-                    match into_mesh(&to_mesh, &firewall, &counters, p) {
-                        Err(SendError::Full) => std::thread::sleep(Duration::from_millis(1)),
-                        _ => return,
-                    }
+                if to_mesh.capacity() == 0 {
+                    return false;
                 }
+                !matches!(into_mesh(&to_mesh, &firewall, &counters, p), Err(SendError::Full))
             });
             match stream::Streams::start(address, mtu, out) {
                 Ok(s) => s,

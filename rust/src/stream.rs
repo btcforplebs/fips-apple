@@ -29,12 +29,17 @@ use std::collections::{HashSet, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv6Addr, TcpListener, TcpStream};
 use std::ops::Range;
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-pub type ToMesh = Arc<dyn Fn(&[u8]) + Send + Sync>;
+/// Hands one packet to the mesh. `false` means the mesh queue is full and
+/// the packet was not taken: the engine keeps it and tries again, and sends
+/// nothing new until it has gone (no sleeping, no dropping).
+pub type ToMesh = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
 
 /// smoltcp's local ports: below Darwin's ephemeral range (49152-65535).
 pub const PORTS: Range<u16> = 40000..49000;
@@ -45,12 +50,24 @@ pub const TRIES: u32 = 8;
 /// How long one connection on a stream port has to send its token line.
 const TOKEN_WAIT: Duration = Duration::from_secs(2);
 const TOKEN_HEX: usize = 32;
-/// Open streams at once; more is refused (NE memory: 2 x BUF each).
+/// Open streams at once; more is refused (NE memory: RX_BUF + TX_BUF each).
 pub const MAX_OPEN: usize = 8;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const KEEP_ALIVE: Duration = Duration::from_secs(20);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
-const BUF: usize = 64 * 1024;
+/// The receive buffer is the window the far side may have in flight: one
+/// stream carries at most this much per mesh round trip (256 KB is ~8.5 MB/s
+/// at 30 ms). smoltcp scales the window past 64 KB on its own. Sends stay at
+/// 64 KB in flight: more only queues up ahead of other streams' packets.
+const RX_BUF: usize = 256 * 1024;
+const TX_BUF: usize = 64 * 1024;
+/// Packets held back while the mesh queue is full; past this (only ACKs
+/// can add to it then) a packet is dropped and TCP resends it.
+const BACKLOG: usize = 256;
+/// Longest sleep with streams open or waiting (deadline checks), and with
+/// packets held back for a full mesh queue.
+const OPEN_WAIT: Duration = Duration::from_millis(100);
+const BACKLOG_WAIT: Duration = Duration::from_millis(1);
 
 /// 128 random bits, hex.
 pub fn random_hex() -> String {
@@ -89,13 +106,21 @@ struct Ask {
     proof: String,
 }
 
-/// The stream engine beside one node. Cheap when idle: one thread that
-/// sleeps on its packet channel.
+/// The stream engine beside one node. Cheap when idle: one thread asleep in
+/// `poll(2)` on its loopback sockets and a wake socket, so it runs the moment
+/// an app writes, a full local socket drains, or a mesh packet arrives.
 pub struct Streams {
     asks: Mutex<Vec<Ask>>,
     /// smoltcp local ports in use: the pump hands their packets here.
     held: Arc<Mutex<HashSet<u16>>>,
     from_mesh: Mutex<Sender<Vec<u8>>>,
+    /// One byte here wakes the engine; `armed` keeps it to one per sleep.
+    wake: UnixStream,
+    /// A second handle on the engine's read end, so it stays open while
+    /// `Streams` lives: a `wake()` after the thread ended (from `take()`
+    /// racing `stop()`) must not write to a closed peer (SIGPIPE).
+    _woken: UnixStream,
+    armed: AtomicBool,
     own: Ipv6Addr,
     stop: Arc<AtomicBool>,
     pub counters: Arc<Counters>,
@@ -105,10 +130,16 @@ pub struct Streams {
 impl Streams {
     pub fn start(own: Ipv6Addr, mtu: usize, to_mesh: ToMesh) -> std::io::Result<Arc<Self>> {
         let (tx, rx) = channel();
+        let (wake, woken) = UnixStream::pair()?;
+        wake.set_nonblocking(true)?;
+        woken.set_nonblocking(true)?;
         let s = Arc::new(Self {
             asks: Mutex::new(Vec::new()),
             held: Arc::new(Mutex::new(HashSet::new())),
             from_mesh: Mutex::new(tx),
+            wake,
+            _woken: woken.try_clone()?,
+            armed: AtomicBool::new(false),
             own,
             stop: Arc::new(AtomicBool::new(false)),
             counters: Arc::new(Counters::default()),
@@ -116,7 +147,7 @@ impl Streams {
         });
         let t = {
             let s = s.clone();
-            std::thread::Builder::new().name("fipsnode-stream".into()).spawn(move || run(&s, mtu, to_mesh, rx))?
+            std::thread::Builder::new().name("fipsnode-stream".into()).spawn(move || run(&s, mtu, to_mesh, rx, woken))?
         };
         *s.thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(t);
         Ok(s)
@@ -141,6 +172,7 @@ impl Streams {
             proof: offer.proof.clone(),
         });
         self.counters.waiting.fetch_add(1, Ordering::Relaxed);
+        self.wake();
         Ok(offer)
     }
 
@@ -152,12 +184,22 @@ impl Streams {
             return false;
         }
         let _ = self.from_mesh.lock().unwrap_or_else(|e| e.into_inner()).send(pkt.to_vec());
+        self.wake();
         true
+    }
+
+    /// Wake the engine thread. Only the first call after it went to sleep
+    /// writes; a full wake socket already means "awake".
+    fn wake(&self) {
+        if !self.armed.swap(true, Ordering::SeqCst) {
+            let _ = (&self.wake).write(&[1]);
+        }
     }
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
         let _ = self.from_mesh.lock().unwrap_or_else(|e| e.into_inner()).send(Vec::new());
+        self.wake();
         if let Some(t) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = t.join();
         }
@@ -182,9 +224,25 @@ struct Dev {
     from_mesh: Receiver<Vec<u8>>,
     mtu: usize,
     rx: VecDeque<Vec<u8>>,
+    /// Packets the full mesh queue did not take yet, oldest first.
+    backlog: VecDeque<Vec<u8>>,
+}
+impl Dev {
+    /// Hand held-back packets to the mesh, oldest first, until it is full.
+    fn flush(&mut self) {
+        while let Some(p) = self.backlog.front() {
+            if !(self.to_mesh)(p) {
+                return;
+            }
+            self.backlog.pop_front();
+        }
+    }
 }
 struct Rx(Vec<u8>);
-struct Tx<'a>(&'a ToMesh);
+struct Tx<'a> {
+    to_mesh: &'a ToMesh,
+    backlog: &'a mut VecDeque<Vec<u8>>,
+}
 impl RxToken for Rx {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
         f(&self.0)
@@ -194,7 +252,10 @@ impl TxToken for Tx<'_> {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
         let mut buf = vec![0u8; len];
         let r = f(&mut buf);
-        (self.0)(&buf);
+        // Behind held-back packets, or into a full queue: hold it (order kept).
+        if (!self.backlog.is_empty() || !(self.to_mesh)(&buf)) && self.backlog.len() < BACKLOG {
+            self.backlog.push_back(buf);
+        }
         r
     }
 }
@@ -207,10 +268,15 @@ impl Device for Dev {
                 self.rx.push_back(p);
             }
         }
-        self.rx.pop_front().map(|p| (Rx(p), Tx(&self.to_mesh)))
+        let p = self.rx.pop_front()?;
+        Some((Rx(p), Tx { to_mesh: &self.to_mesh, backlog: &mut self.backlog }))
     }
     fn transmit(&mut self, _: Instant) -> Option<Tx<'_>> {
-        Some(Tx(&self.to_mesh))
+        // While the mesh queue is full, new data waits in the socket buffers.
+        if !self.backlog.is_empty() {
+            return None;
+        }
+        Some(Tx { to_mesh: &self.to_mesh, backlog: &mut self.backlog })
     }
     fn capabilities(&self) -> DeviceCapabilities {
         let mut c = DeviceCapabilities::default();
@@ -242,7 +308,9 @@ struct Splice {
 }
 
 fn socket() -> tcp::Socket<'static> {
-    let mut s = tcp::Socket::new(tcp::SocketBuffer::new(vec![0; BUF]), tcp::SocketBuffer::new(vec![0; BUF]));
+    let mut s = tcp::Socket::new(tcp::SocketBuffer::new(vec![0; RX_BUF]), tcp::SocketBuffer::new(vec![0; TX_BUF]));
+    // With a 256 KB window, no full-window bursts into the mesh queue.
+    s.set_congestion_control(tcp::CongestionControl::Reno);
     s.set_nagle_enabled(false);
     s.set_keep_alive(Some(KEEP_ALIVE.into()));
     s.set_timeout(Some(CONNECT_TIMEOUT.into()));
@@ -267,8 +335,28 @@ fn note(s: String) {
     tracing::info!("stream: {s}");
 }
 
-fn run(me: &Streams, mtu: usize, to_mesh: ToMesh, from_mesh: Receiver<Vec<u8>>) {
-    let mut dev = Dev { to_mesh, from_mesh, mtu, rx: VecDeque::new() };
+#[repr(C)]
+struct PollFd {
+    fd: RawFd,
+    events: i16,
+    revents: i16,
+}
+const POLLIN: i16 = 0x1;
+const POLLOUT: i16 = 0x4;
+unsafe extern "C" {
+    fn poll(fds: *mut PollFd, nfds: u32, timeout: i32) -> i32;
+}
+
+/// Sleep until one of `fds` is ready or `wait` runs out.
+fn sleep_on(fds: &mut [PollFd], wait: Duration) {
+    // Round up: a 0.4 ms smoltcp timer must not spin as a 0 ms timeout.
+    let ms = wait.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
+    // SAFETY: `fds` is a live, correctly laid out pollfd array of its length.
+    unsafe { poll(fds.as_mut_ptr(), fds.len() as u32, ms) };
+}
+
+fn run(me: &Streams, mtu: usize, to_mesh: ToMesh, from_mesh: Receiver<Vec<u8>>, mut woken: UnixStream) {
+    let mut dev = Dev { to_mesh, from_mesh, mtu, rx: VecDeque::new(), backlog: VecDeque::new() };
     let mut iface = Interface::new(Config::new(HardwareAddress::Ip), &mut dev, Instant::now());
     iface.update_ip_addrs(|a| {
         let _ = a.push(IpCidr::new(IpAddress::Ipv6(me.own), 8));
@@ -278,15 +366,22 @@ fn run(me: &Streams, mtu: usize, to_mesh: ToMesh, from_mesh: Receiver<Vec<u8>>) 
     let mut splices: Vec<Splice> = Vec::new();
     let mut next = PORTS.start;
     let c = &me.counters;
-    let mut buf = vec![0u8; BUF];
+    let mut buf = vec![0u8; RX_BUF];
+    let mut fds: Vec<PollFd> = Vec::new();
 
     while !me.stop.load(Ordering::SeqCst) {
+        // Re-arm the wake before reading anything, so a packet or ask that
+        // lands after this point always writes a fresh wake byte.
+        let mut drain = [0u8; 64];
+        while matches!(woken.read(&mut drain), Ok(n) if n > 0) {}
+        me.armed.swap(false, Ordering::SeqCst);
         let now = std::time::Instant::now();
         for ask in me.asks.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
             let local = ask.listener.local_addr().map(|a| a.port()).unwrap_or(0);
             waiting.push(Waiting { ask, local, until: now + WAIT, tries: 0, hand: Vec::new() });
         }
 
+        dev.flush();
         iface.poll(Instant::now(), &mut dev, &mut sockets);
         let mut busy = false;
 
@@ -458,16 +553,43 @@ fn run(me: &Streams, mtu: usize, to_mesh: ToMesh, from_mesh: Receiver<Vec<u8>>) 
         c.open.store(splices.len() as u64, Ordering::Relaxed);
 
         if !busy {
-            let wait = iface
+            // Sleep until a local socket can move bytes, a mesh packet or ask
+            // wakes us, or a smoltcp timer or token deadline is due.
+            let mut wait = iface
                 .poll_delay(Instant::now(), &sockets)
                 .map(|d| Duration::from_micros(d.total_micros()))
-                .unwrap_or(Duration::from_millis(50))
-                .min(if waiting.is_empty() && splices.is_empty() { Duration::from_millis(250) } else { Duration::from_millis(5) });
-            if let Ok(p) = dev.from_mesh.recv_timeout(wait) {
-                if !p.is_empty() {
-                    dev.rx.push_back(p);
+                .unwrap_or(Duration::from_millis(250))
+                .min(if waiting.is_empty() && splices.is_empty() { Duration::from_millis(250) } else { OPEN_WAIT });
+            if !dev.backlog.is_empty() {
+                // smoltcp may call itself due now (it can't send): retry on a short timer.
+                wait = BACKLOG_WAIT;
+            }
+            fds.clear();
+            fds.push(PollFd { fd: woken.as_raw_fd(), events: POLLIN, revents: 0 });
+            for w in &waiting {
+                wait = wait.min(w.until.saturating_duration_since(now));
+                fds.push(PollFd { fd: w.ask.listener.as_raw_fd(), events: POLLIN, revents: 0 });
+                for (stream, _, until) in &w.hand {
+                    wait = wait.min(until.saturating_duration_since(now));
+                    fds.push(PollFd { fd: stream.as_raw_fd(), events: POLLIN, revents: 0 });
                 }
             }
+            for sp in &splices {
+                let s = sockets.get::<tcp::Socket>(sp.handle);
+                let mut events = 0;
+                // App bytes only when smoltcp has room for them (else the
+                // mesh's ACK, a wake, frees the room).
+                if !sp.local_eof && s.may_send() && s.send_capacity() > s.send_queue() {
+                    events |= POLLIN;
+                }
+                if !sp.pending.is_empty() {
+                    events |= POLLOUT;
+                }
+                if events != 0 {
+                    fds.push(PollFd { fd: sp.local.as_raw_fd(), events, revents: 0 });
+                }
+            }
+            sleep_on(&mut fds, wait);
         }
     }
 }
@@ -498,6 +620,7 @@ mod tests {
         let tx = Mutex::new(tx);
         let s = Streams::start(OWN, 1280, Arc::new(move |p: &[u8]| {
             let _ = tx.lock().unwrap().send(p.to_vec());
+            true
         }))
         .unwrap();
         (s, rx)
@@ -600,6 +723,57 @@ mod tests {
         assert_eq!(line(&mut extra), None, "extra connection closed");
         drop(held);
         s.stop();
+    }
+
+    #[test]
+    fn a_full_mesh_queue_holds_packets_back_without_stalling_or_dropping() {
+        let (tx, rx) = channel::<Vec<u8>>();
+        let tx = Mutex::new(tx);
+        let full = Arc::new(AtomicBool::new(true));
+        let refused = Arc::new(AtomicU64::new(0));
+        let s = {
+            let (full, refused) = (full.clone(), refused.clone());
+            Streams::start(OWN, 1280, Arc::new(move |p: &[u8]| {
+                if full.load(Ordering::SeqCst) {
+                    refused.fetch_add(1, Ordering::SeqCst);
+                    return false;
+                }
+                let _ = tx.lock().unwrap().send(p.to_vec());
+                true
+            }))
+            .unwrap()
+        };
+        let o = s.offer(FAR, 5900).unwrap();
+        let mut app = TcpStream::connect(("127.0.0.1", o.port)).unwrap();
+        app.write_all(format!("{}\n", o.token).as_bytes()).unwrap();
+        // The engine answers the app at once although the mesh takes nothing.
+        let start = std::time::Instant::now();
+        assert_eq!(line(&mut app).as_deref(), Some(o.proof.as_str()));
+        until("SYN refused by the full queue", || refused.load(Ordering::SeqCst) >= 1);
+        assert!(start.elapsed() < Duration::from_millis(500), "the full queue stalled the engine");
+        assert!(rx.try_recv().is_err());
+        // Room again: the held SYN goes on the short retry, not smoltcp's 1 s resend.
+        full.store(false, Ordering::SeqCst);
+        let opened = std::time::Instant::now();
+        let syn = rx.recv_timeout(Duration::from_secs(3)).expect("held SYN sent");
+        assert!(opened.elapsed() < Duration::from_millis(500), "SYN waited {:?}", opened.elapsed());
+        assert_eq!(u16::from_be_bytes([syn[42], syn[43]]), 5900);
+        s.stop();
+    }
+
+    #[test]
+    fn a_wake_after_the_engine_thread_ended_never_meets_a_closed_peer() {
+        let (s, _rx) = engine();
+        s.stop();
+        // `stop()` landing just before the thread re-armed leaves `armed`
+        // false; a pump `take()` then writes. A closed peer there is SIGPIPE
+        // in a host that does not ignore it (Rust's test runtime does, so it
+        // shows here as BrokenPipe).
+        s.armed.store(false, Ordering::SeqCst);
+        match (&s.wake).write(&[1]) {
+            Ok(_) => {}
+            Err(e) => assert_eq!(e.kind(), ErrorKind::WouldBlock, "wake write after stop: {e}"),
+        }
     }
 
     #[test]
